@@ -231,8 +231,64 @@ jobs:
             # which the generic pattern below picks instead and which says
             # nothing about what to fix, so this is looked for first.
             s="$(grep -E '\.dart:[0-9]+:[0-9]+: Error: ' "$file" 2>/dev/null | head -n 1 || true)"
+            # An asset pubspec.yaml lists that isn't in the repo: often .env,
+            # or a folder git didn't keep because it had no files yet. Flutter
+            # names it, then Gradle says only that the Flutter process
+            # "finished with non-zero exit value 1", which the Gradle block
+            # below would pick.
+            if [ -z "$s" ]; then
+              s="$(grep -E 'No file or variants found for asset|unable to find directory entry in pubspec\.yaml' "$file" 2>/dev/null | head -n 1 || true)"
+            fi
+            # A file the Xcode project lists and the repo doesn't have (a
+            # Firebase GoogleService-Info.plist, usually). Flutter starts each
+            # Xcode error with "Error (Xcode):" and ends with "Failed to build
+            # iOS app", which the generic pattern below would pick.
+            if [ -z "$s" ]; then
+              s="$(grep -E 'Build input file cannot be found|^Error \(Xcode\): ' "$file" 2>/dev/null | head -n 1 || true)"
+            fi
+            # Vite prints "x Build failed in 1.02s", then "error during build:"
+            # with the cause on the line after it.
+            if [ -z "$s" ]; then
+              s="$(awk 'f && /[^[:space:]]/ { print; exit } /error during build:/ { f = 1 }' "$file" 2>/dev/null || true)"
+            fi
+            # build_runner names the generator and file ("[SEVERE] freezed on
+            # lib/models/user.dart:"), gives the cause on the lines after it,
+            # and ends with "[SEVERE] Failed after 8.2s", which says nothing.
+            if [ -z "$s" ]; then
+              s="$(awk '
+                f && /[^[:space:]]/ { print out " " $0; done = 1; exit }
+                /^\[SEVERE\]/ && !/Failed after/ { out = $0; f = 1 }
+                END { if (f && !done) print out }
+              ' "$file" 2>/dev/null || true)"
+            fi
+            # Gradle says what stopped it under "* What went wrong:", a few
+            # lines after "FAILURE: Build failed with an exception.", which the
+            # generic pattern below picks instead and which names no cause.
+            # Up to six lines of it are joined into one, because the first is
+            # often only a heading ("Script compilation errors:", "Execution
+            # failed for task ..."), with the cause on the lines under it.
+            if [ -z "$s" ]; then
+              s="$(awk '
+                /^\* What went wrong:/ { f = 1; next }
+                f && /^\* [A-Z][a-z ]*:/ { exit }
+                f && /[^[:space:]]/ {
+                  line = $0
+                  sub(/^[[:space:]>^]+/, "", line)
+                  if (line != "") { out = out (out == "" ? "" : " ") line; n++ }
+                  if (n >= 6) exit
+                }
+                END { print out }
+              ' "$file" 2>/dev/null || true)"
+            fi
             if [ -z "$s" ]; then
               s="$(grep -iE '(^npm (ERR!|error)|ERESOLVE|EUSAGE|Could not find|Unable to resolve|Capacitor.*(error|failed)|failed to|exception|fatal|denied)' "$file" 2>/dev/null | head -n 1 || true)"
+            fi
+            # A Node tool's own error, such as expo prebuild's, is a line that
+            # starts with "Error:" (or "CommandError:"), after a status line
+            # like "✖ Prebuild failed" that the pattern below would pick.
+            # Capacitor's CLI starts its errors with "[error]".
+            if [ -z "$s" ]; then
+              s="$(grep -E '^([A-Za-z]*Error): |^\[error\] ' "$file" 2>/dev/null | head -n 1 || true)"
             fi
             if [ -z "$s" ]; then
               s="$(grep -iE 'error|failed|exception|fatal|denied' "$file" 2>/dev/null | head -n 1 || true)"
@@ -272,6 +328,13 @@ jobs:
               *"could not resolve entry module"*|*"no index.html"*|*"npm error code enoent"*|*"missing script: \"build\""*|*"no package.json"*|*"enoent: no such file or directory, open 'package.json'"*)
                 printf 'project_structure_error'; return ;;
             esac
+            # A file the build needs that isn't in the repo: an asset
+            # pubspec.yaml lists, Firebase's config files, the Gradle wrapper.
+            # Gradle and Xcode report these as their own failures.
+            case "$lc" in
+              *"no file or variants found for asset"*|*"unable to find directory entry in pubspec.yaml"*|*"google-services.json is missing"*|*"cannot copy google-services.json"*|*"build input file cannot be found"*|*"gradlewrappermain"*)
+                printf 'project_structure_error'; return ;;
+            esac
             # The app's own code doesn't compile ("lib/x.dart:11:20: Error:").
             # Gradle wraps it in "Execution failed for task", so without this it
             # lands in gradle_error. Before signing and timeout: the app's code
@@ -280,6 +343,12 @@ jobs:
             if [[ "$lc" =~ $dart_re ]]; then
               printf 'code_error'; return
             fi
+            # build_runner couldn't generate the app's code (the step that runs
+            # it is named in the haystack): a generator rejected the code.
+            case "$lc" in
+              *"generate code with build_runner"*)
+                printf 'code_error'; return ;;
+            esac
             case "$lc" in
               *"keystore"*|*"jarsigner"*|*"apksigner"*|*"code sign"*|*"codesign"*|*"provisioning profile"*|*"no signing certificate"*|*"apple_cert"*|*"android_key"*|*"signingconfig"*)
                 printf 'signing_error'; return ;;
@@ -383,7 +452,7 @@ jobs:
               echo "$label" > /tmp/lov_failed_step
               printf '%s' "$summary" > /tmp/lov_error_summary
               printf '%s' "$category" > /tmp/lov_error_category
-              echo "::warning::Build step '$label' failed — category=$category"
+              echo "::warning::Build step '$label' failed, category=$category"
               tail -n 120 "$tmp" | while IFS= read -r line; do "$0" log "$line" error; done
               "$0" log "Category: $category" error
               "$0" fail "$label" "$summary" "$tmp" "$category"
@@ -505,6 +574,101 @@ jobs:
         working-directory: ${{ env.APP_DIR }}
         shell: bash
         run: lov_report run "flutter pub get" flutter pub get
+      - name: Prepare asset folders and generated code
+        working-directory: ${{ env.APP_DIR }}
+        shell: bash
+        run: |
+          python3 - > /tmp/lov_flutter_sources <<'PY' || true
+          import os, re
+          from pathlib import Path
+
+          pubspec = Path("pubspec.yaml").read_text(encoding="utf-8", errors="replace")
+
+          made = []
+          in_flutter, assets_indent = False, None
+          for raw in pubspec.splitlines():
+              line = re.sub(r"\s+#.*$", "", raw).rstrip()
+              if not line.strip() or line.lstrip().startswith("#"):
+                  continue
+              indent = len(line) - len(line.lstrip())
+              if indent == 0:
+                  in_flutter, assets_indent = line.startswith("flutter:"), None
+                  continue
+              if not in_flutter:
+                  continue
+              if assets_indent is not None and indent <= assets_indent:
+                  assets_indent = None
+              if assets_indent is None:
+                  if re.match(r"\s+assets:\s*$", line):
+                      assets_indent = indent
+                  continue
+              m = re.match(r"\s*-\s*(?:path:\s*)?[\"']?([^\"']+?)[\"']?$", line)
+              if not m:
+                  continue
+              entry = m.group(1).strip()
+              if (entry.endswith("/") and not entry.startswith(("/", "packages/"))
+                      and ".." not in entry.split("/") and not os.path.isdir(entry)):
+                  os.makedirs(entry, exist_ok=True)
+                  made.append(entry)
+
+          name = re.search(r"^name:\s*[\"']?([A-Za-z0-9_]+)", pubspec, re.M)
+          package = name.group(1) if name else None
+          generated = re.compile(r"\.(g|freezed|gr|config|gen|mocks|chopper)\.dart$")
+          missing = []
+          for path in sorted(Path("lib").rglob("*.dart")):
+              try:
+                  text = path.read_text(encoding="utf-8", errors="replace")
+              except OSError:
+                  continue
+              for m in re.finditer(r"^\s*(?:part|import|export)\s+[\"']([^\"']+\.dart)[\"']", text, re.M):
+                  uri = m.group(1)
+                  if not generated.search(uri):
+                      continue
+                  if uri.startswith("package:"):
+                      prefix = "package:" + (package or "") + "/"
+                      if not package or not uri.startswith(prefix):
+                          continue
+                      target = Path("lib") / uri[len(prefix):]
+                  elif ":" in uri:
+                      continue
+                  else:
+                      target = path.parent / uri
+                  if not target.exists() and str(target) not in missing:
+                      missing.append(str(target))
+
+          def listed(items):
+              return ", ".join(items[:5]) + (" and %d more" % (len(items) - 5) if len(items) > 5 else "")
+
+          if made:
+              print("FOLDERS=" + listed(made))
+          if missing:
+              print("GENERATED=" + listed(missing))
+          PY
+          folders="$(grep -m1 '^FOLDERS=' /tmp/lov_flutter_sources | cut -d= -f2- || true)"
+          generated="$(grep -m1 '^GENERATED=' /tmp/lov_flutter_sources | cut -d= -f2- || true)"
+          if [ -n "$folders" ]; then
+            lov_report log "Created the asset folders pubspec.yaml lists and the repo doesn't have (git keeps no empty folder): $folders" info
+          fi
+          if [ -n "$generated" ]; then
+            if grep -qE '^[[:space:]]+build_runner[[:space:]]*:' pubspec.yaml; then
+              lov_report log "The code uses generated files the repo doesn't have ($generated), so this build makes them with build_runner" info
+              lov_report run "Generate code with build_runner" dart run build_runner build --delete-conflicting-outputs
+            else
+              lov_report log "The code uses generated files the repo doesn't have ($generated), and pubspec.yaml lists no build_runner to make them" info
+            fi
+          fi
+      - name: Use the build machine's Java for Gradle
+        working-directory: ${{ env.APP_DIR }}
+        shell: bash
+        run: |
+          for f in android/gradle.properties gradle.properties; do
+            [ -f "$f" ] || continue
+            jh="$(sed -nE 's/^[[:space:]]*org\.gradle\.java\.home[[:space:]]*[=:][[:space:]]*//p' "$f" | tail -n 1 | tr -d '\r')"
+            [ -n "$jh" ] || continue
+            [ -x "$jh/bin/java" ] && continue
+            sed -i -E '/^[[:space:]]*org\.gradle\.java\.home[[:space:]]*[=:]/d' "$f"
+            lov_report log "Ignored org.gradle.java.home in $f for this build: it names a Java folder that is on your computer, not on GitHub's build machine, so Gradle uses the machine's own Java. Your repo is unchanged." warn
+          done
       - name: Configure Android signing
         working-directory: ${{ env.APP_DIR }}
         shell: bash
