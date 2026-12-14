@@ -1048,7 +1048,12 @@ jobs:
             'build/app/outputs/apk/*/*.apk' \
             'build/app/outputs/bundle/*/*.aab'
       - name: Upload Flutter Android artifact
+        id: github_copy
         if: ${{ env.SKIP_ARTIFACT_UPLOAD != 'true' && (env.SKIP_GITHUB_ARTIFACT != 'true' || env.CORENNA_UPLOAD_FAILED == 'true') }}
+        # The file is on Corenna already unless CORENNA_UPLOAD_FAILED says otherwise, so a
+        # GitHub copy that fails (a full artifact quota on the account) must not fail a
+        # build someone paid for. When Corenna has no copy, this one has to work.
+        continue-on-error: ${{ env.CORENNA_UPLOAD_FAILED != 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: android-release-${{ env.BUILD_TYPE }}-${{ env.BUILD_NUMBER }}
@@ -1063,6 +1068,8 @@ jobs:
         run: |
           if [ "${{ env.SKIP_ARTIFACT_UPLOAD }}" = "true" ]; then
             lov_report log "Sandbox build: artifact upload skipped" success
+          elif [ "${{ steps.github_copy.outcome }}" = "failure" ]; then
+            lov_report log "Saved on Corenna, where you download it. GitHub refused the extra copy on this run (often a full artifact storage quota on the GitHub account); the download does not need it." warn
           else
             lov_report log "Android ${{ env.BUILD_TYPE }} artifact uploaded (#${{ env.BUILD_NUMBER }})" success
           fi
@@ -1070,6 +1077,8 @@ jobs:
       - name: Report final status
         if: always()
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           failed_step=""
           error_summary=""
@@ -1083,6 +1092,16 @@ jobs:
             lov_report final cancelled "Workflow cancelled" "$failed_step" "$error_summary" "$error_category"
           else
             msg="Workflow job failed (see GitHub Actions logs)"
+            # A step GitHub runs itself (checkout, a setup action, the GitHub copy)
+            # reports nothing to Corenna, so its failure arrived nameless: a paying
+            # customer's four failed builds (Dec 13, 2026) said only "Workflow job
+            # failed". The run can still name it: actions: read covers this call.
+            if [ -z "$failed_step" ]; then
+              failed_step="$(curl -sS --max-time 15 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/${GITHUB_RUN_ATTEMPT:-1}/jobs" 2>/dev/null \
+                | python3 -c "$(printf '%s\n' 'import json, sys' 'try:' '    jobs = json.load(sys.stdin).get("jobs", [])' 'except Exception:' '    jobs = []' 'for job in jobs:' '    for step in job.get("steps") or []:' '        if step.get("conclusion") == "failure":' '            print(step.get("name", "")[:120])' '            sys.exit(0)')" 2>/dev/null || true)"
+              [ -n "$failed_step" ] && msg="The step \"$failed_step\" failed (see GitHub Actions logs)"
+            fi
             [ -n "$error_summary" ] && msg="$error_summary"
             [ -z "$error_category" ] && error_category="unknown"
             lov_report final failed "$msg" "$failed_step" "$error_summary" "$error_category"
