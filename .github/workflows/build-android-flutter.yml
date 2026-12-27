@@ -28,6 +28,7 @@ jobs:
       BUNDLE_ID:          ${{ fromJSON(inputs.config).bundle_id }}
       REPORT_URL:         ${{ fromJSON(inputs.config).report_url }}
       BUILD_TYPE:         ${{ fromJSON(inputs.config).build_type }}
+      APK_FOR:            ${{ fromJSON(inputs.config).apk_for }}
       SKIP_ARTIFACT_UPLOAD: ${{ fromJSON(inputs.config).skip_artifact_upload }}
       SKIP_GITHUB_ARTIFACT: ${{ fromJSON(inputs.config).skip_github_artifact }}
     steps:
@@ -832,6 +833,23 @@ jobs:
             lov_report fail "Configure Android signing" "Android signing secrets are incomplete; refusing to produce an unsigned debug artifact" "" "signing_error"
             exit 1
           fi
+      - name: Choose the chip types
+        shell: bash
+        run: |
+          # An .apk for phones and tablets carries ARM code only: every phone
+          # and tablet runs it, and the file is smaller (a React Native build
+          # also compiles its native code for two chip types instead of four).
+          # Chromebooks with Intel or AMD chips, and emulators on such
+          # computers, need the x86 code too. An .aab keeps every chip type the
+          # project lists: Google Play sends each phone its own part.
+          if [ "$BUILD_TYPE" != "apk" ]; then exit 0; fi
+          if [ "${APK_FOR:-}" = "chromebook" ]; then
+            echo "FLUTTER_TARGET_PLATFORMS=android-arm,android-arm64,android-x64" >> "$GITHUB_ENV"
+            lov_report log "APK for Chromebooks and emulators: ARM and x86 code (arm64-v8a, armeabi-v7a, x86_64)" info
+          else
+            echo "FLUTTER_TARGET_PLATFORMS=android-arm,android-arm64" >> "$GITHUB_ENV"
+            lov_report log "APK for phones and tablets: ARM code only (arm64-v8a, armeabi-v7a)" info
+          fi
       - name: Build Flutter Android artifact
         working-directory: ${{ env.APP_DIR }}
         shell: bash
@@ -856,7 +874,12 @@ jobs:
           if flutter build "$target" --android-skip-build-dependency-validation --help >/dev/null 2>&1; then
             skip_version_check=(--android-skip-build-dependency-validation)
           fi
-          lov_report run "flutter build $target" corenna_maven_retry flutter build "$target" --release --build-name="$APP_VERSION" --build-number="$BUILD_NUMBER" "${skip_version_check[@]}"
+          # The chip types an .apk carries, from "Choose the chip types".
+          platforms=()
+          if [ "$target" = "apk" ] && [ -n "${FLUTTER_TARGET_PLATFORMS:-}" ]; then
+            platforms=(--target-platform "$FLUTTER_TARGET_PLATFORMS")
+          fi
+          lov_report run "flutter build $target" corenna_maven_retry flutter build "$target" --release --build-name="$APP_VERSION" --build-number="$BUILD_NUMBER" "${skip_version_check[@]}" "${platforms[@]}"
       - name: Report the Android target
         if: success()
         working-directory: ${{ env.APP_DIR }}
