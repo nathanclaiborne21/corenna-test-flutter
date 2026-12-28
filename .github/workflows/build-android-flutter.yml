@@ -725,6 +725,13 @@ jobs:
             CORENNA_MAVEN_MIRROR=off "$@"
             exit $?
           fi
+          if [ "$status" -ne 0 ] && grep -Eq '^[[:space:]]*- https://plugins\.gradle\.org/|Could not (GET|HEAD|get resource|parse POM|download).*https://plugins\.gradle\.org/' "$out"; then
+            rm -f "$out"
+            echo "Corenna: the Gradle Plugin Portal didn't give this build every file it needs. It sometimes misses a file for a moment, so the build runs once more."
+            sleep "${CORENNA_RETRY_PAUSE:-20}"
+            "$@"
+            exit $?
+          fi
           rm -f "$out"
           exit "$status"
 
